@@ -44,7 +44,7 @@
 <p id="errorMessage" hidden></p>
 
 <main id="transcript">
-  <p>Open an interview folder (one .json and one .wav) with the button above.</p>
+  <p>Open an interview folder (one .json and one .mp3) with the button above.</p>
 </main>
 
 <script>
@@ -206,10 +206,13 @@ async function loadFolder(folderName, topLevelFiles) {
 
   const foundNames = topLevelFiles.map((file) => file.name).join(", ");
   const transcriptFile = topLevelFiles.find((file) => file.name.toLowerCase().endsWith(".json"));
-  const audioFile = topLevelFiles.find((file) => file.name.toLowerCase().endsWith(".wav"));
+  // Prefer mp3; fall back to wav so folders converted before the switch still open
+  const audioFile =
+    topLevelFiles.find((file) => file.name.toLowerCase().endsWith(".mp3")) ||
+    topLevelFiles.find((file) => file.name.toLowerCase().endsWith(".wav"));
   const plainTextFile = topLevelFiles.find((file) => file.name.toLowerCase().endsWith(".txt"));
   if (!transcriptFile) throw new Error(`No .json file in ${folderName}. Found: ${foundNames}`);
-  if (!audioFile) throw new Error(`No .wav file in ${folderName}. Found: ${foundNames}`);
+  if (!audioFile) throw new Error(`No .mp3 or .wav file in ${folderName}. Found: ${foundNames}`);
 
   segmentList = JSON.parse(await transcriptFile.text());
   for (const segment of segmentList) {
