@@ -1,0 +1,327 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Transcript viewer</title>
+<style>
+  body { max-width: 800px; }
+  #playerBar { position: sticky; top: 0; background: white; }
+  #audioPlayer { width: 100%; }
+  #skipButtons { display: flex; justify-content: space-between; }
+  .label { cursor: pointer; -webkit-user-select: none; user-select: none; }
+  .text:focus { outline: none; }
+  .segment.active { background: yellow; color: black; }
+  .edited { color: red; font-weight: bold; }
+</style>
+</head>
+<body>
+
+<p><strong id="pageTitle">Transcript viewer</strong></p>
+<button id="openFolderButton">Open folder</button>
+<button id="setStartFolderButton">Set start folder</button>
+<span id="startFolderName"></span>
+<button id="saveButton" disabled>Save to edited folder</button>
+<span id="saveStatus"></span>
+
+<div id="playerBar">
+  <audio id="audioPlayer" controls></audio>
+  <div id="skipButtons">
+    <span>
+      <button class="skipButton" data-seconds="-10">-10s</button>
+      <button class="skipButton" data-seconds="-5">-5s</button>
+      <button class="skipButton" data-seconds="-1">-1s</button>
+    </span>
+    <span>
+      <button class="skipButton" data-seconds="1">+1s</button>
+      <button class="skipButton" data-seconds="5">+5s</button>
+      <button class="skipButton" data-seconds="10">+10s</button>
+    </span>
+  </div>
+</div>
+
+<div id="speakerNames"></div>
+<p id="errorMessage" hidden></p>
+
+<main id="transcript">
+  <p>Open an interview folder (one .json and one .wav) with the button above.</p>
+</main>
+
+<script>
+const audioPlayer = document.getElementById("audioPlayer");
+const pageTitle = document.getElementById("pageTitle");
+const speakerNamesBox = document.getElementById("speakerNames");
+const errorMessage = document.getElementById("errorMessage");
+const transcriptBox = document.getElementById("transcript");
+const openFolderButton = document.getElementById("openFolderButton");
+const saveButton = document.getElementById("saveButton");
+const setStartFolderButton = document.getElementById("setStartFolderButton");
+const startFolderName = document.getElementById("startFolderName");
+const saveStatus = document.getElementById("saveStatus");
+
+let segmentList = [];
+let segmentElements = [];
+let speakerDisplayNames = {};
+let activeSegmentIndex = -1;
+let audioObjectUrl = null;
+let interviewFolderHandle = null;
+let transcriptFileName = "";
+let plainTextFileName = "";
+let hasUnsavedEdits = false;
+
+function showError(messageText) {
+  errorMessage.textContent = messageText;
+  errorMessage.hidden = false;
+}
+
+window.addEventListener("error", (errorEvent) => {
+  showError(`Error: ${errorEvent.message} (line ${errorEvent.lineno})`);
+});
+window.addEventListener("unhandledrejection", (rejectionEvent) => {
+  // Cancelling the folder dialog rejects with AbortError; that's not a failure worth reporting
+  if (rejectionEvent.reason && rejectionEvent.reason.name === "AbortError") return;
+  showError(`Error: ${rejectionEvent.reason && rejectionEvent.reason.stack || rejectionEvent.reason}`);
+});
+
+window.addEventListener("beforeunload", (unloadEvent) => {
+  if (hasUnsavedEdits) unloadEvent.preventDefault();
+});
+
+function formatTimecode(totalSeconds) {
+  const wholeSeconds = Math.floor(totalSeconds);
+  const hours = Math.floor(wholeSeconds / 3600);
+  const minutes = Math.floor((wholeSeconds % 3600) / 60);
+  const seconds = wholeSeconds % 60;
+  return [hours, minutes, seconds].map((part) => String(part).padStart(2, "0")).join(":");
+}
+
+function renderSpeakerNameInputs() {
+  speakerNamesBox.innerHTML = "";
+  const uniqueSpeakers = [...new Set(segmentList.map((segment) => segment.speaker))];
+  speakerDisplayNames = {};
+  for (const speakerId of uniqueSpeakers) {
+    speakerDisplayNames[speakerId] = speakerId;
+    const speakerLabel = document.createElement("label");
+    speakerLabel.textContent = `${speakerId}: `;
+    const nameInput = document.createElement("input");
+    nameInput.value = speakerId;
+    nameInput.addEventListener("input", () => {
+      speakerDisplayNames[speakerId] = nameInput.value || speakerId;
+      hasUnsavedEdits = true;
+      for (const speakerElement of transcriptBox.querySelectorAll(".speaker")) {
+        if (speakerElement.dataset.speaker === speakerId) speakerElement.textContent = speakerDisplayNames[speakerId];
+      }
+    });
+    speakerLabel.append(nameInput);
+    speakerNamesBox.append(speakerLabel, " ");
+  }
+}
+
+function renderSegmentText(textSpan, originalText, currentText) {
+  const originalWords = originalText.split(/\s+/).filter(Boolean);
+  const currentWords = currentText.split(/\s+/).filter(Boolean);
+
+  // Longest-common-subsequence table: words in the longest shared run are unchanged, the rest of currentWords were added
+  const sharedLength = [];
+  for (let i = 0; i <= originalWords.length; i++) sharedLength.push(new Array(currentWords.length + 1).fill(0));
+  for (let i = originalWords.length - 1; i >= 0; i--) {
+    for (let j = currentWords.length - 1; j >= 0; j--) {
+      sharedLength[i][j] = originalWords[i] === currentWords[j]
+        ? sharedLength[i + 1][j + 1] + 1
+        : Math.max(sharedLength[i + 1][j], sharedLength[i][j + 1]);
+    }
+  }
+
+  textSpan.innerHTML = "";
+  let originalIndex = 0;
+  let currentIndex = 0;
+  while (currentIndex < currentWords.length) {
+    const word = currentWords[currentIndex];
+    const separator = currentIndex > 0 ? " " : "";
+    if (originalIndex < originalWords.length && originalWords[originalIndex] === word) {
+      textSpan.append(separator + word);
+      originalIndex++;
+      currentIndex++;
+    } else if (originalIndex < originalWords.length && sharedLength[originalIndex + 1][currentIndex] >= sharedLength[originalIndex][currentIndex + 1]) {
+      originalIndex++;
+    } else {
+      const editedWord = document.createElement("span");
+      editedWord.className = "edited";
+      editedWord.textContent = word;
+      textSpan.append(separator, editedWord);
+      currentIndex++;
+    }
+  }
+}
+
+function renderSegments() {
+  transcriptBox.innerHTML = "";
+  segmentElements = segmentList.map((segment) => {
+    const segmentParagraph = document.createElement("p");
+    segmentParagraph.className = "segment";
+
+    const labelSpan = document.createElement("span");
+    labelSpan.className = "label";
+    const speakerElement = document.createElement("strong");
+    speakerElement.className = "speaker";
+    speakerElement.dataset.speaker = segment.speaker;
+    speakerElement.textContent = segment.speaker;
+    labelSpan.append(`${formatTimecode(segment.start)} `, speakerElement, ": ");
+    labelSpan.addEventListener("click", () => {
+      audioPlayer.currentTime = segment.start;
+      audioPlayer.play();
+    });
+
+    const textSpan = document.createElement("span");
+    textSpan.className = "text";
+    renderSegmentText(textSpan, segment.originalText, segment.text);
+    // Editable only while being edited: a selection can't cross from one editable element into another
+    textSpan.addEventListener("dblclick", () => {
+      textSpan.contentEditable = "true";
+      textSpan.focus();
+    });
+    textSpan.addEventListener("blur", () => {
+      textSpan.contentEditable = "false";
+      renderSegmentText(textSpan, segment.originalText, segment.text);
+    });
+    textSpan.addEventListener("keydown", (keyEvent) => {
+      if (keyEvent.key === "Escape") textSpan.blur();
+    });
+    textSpan.addEventListener("input", () => {
+      segment.text = textSpan.textContent;
+      hasUnsavedEdits = true;
+    });
+
+    segmentParagraph.append(labelSpan, textSpan);
+    transcriptBox.append(segmentParagraph);
+    return segmentParagraph;
+  });
+  activeSegmentIndex = -1;
+}
+
+async function loadFolder(folderName, topLevelFiles) {
+  errorMessage.hidden = true;
+  saveStatus.textContent = "";
+  pageTitle.textContent = `Loading ${folderName}…`;
+
+  const foundNames = topLevelFiles.map((file) => file.name).join(", ");
+  const transcriptFile = topLevelFiles.find((file) => file.name.toLowerCase().endsWith(".json"));
+  const audioFile = topLevelFiles.find((file) => file.name.toLowerCase().endsWith(".wav"));
+  const plainTextFile = topLevelFiles.find((file) => file.name.toLowerCase().endsWith(".txt"));
+  if (!transcriptFile) throw new Error(`No .json file in ${folderName}. Found: ${foundNames}`);
+  if (!audioFile) throw new Error(`No .wav file in ${folderName}. Found: ${foundNames}`);
+
+  segmentList = JSON.parse(await transcriptFile.text());
+  for (const segment of segmentList) {
+    if (segment.originalText === undefined) segment.originalText = segment.text;
+  }
+  transcriptFileName = transcriptFile.name;
+  plainTextFileName = plainTextFile ? plainTextFile.name : transcriptFile.name.replace(/\.json$/i, ".txt");
+  hasUnsavedEdits = false;
+
+  if (audioObjectUrl) URL.revokeObjectURL(audioObjectUrl);
+  audioObjectUrl = URL.createObjectURL(audioFile);
+  audioPlayer.src = audioObjectUrl;
+
+  pageTitle.textContent = folderName;
+  document.title = folderName;
+  saveButton.disabled = false;
+  renderSpeakerNameInputs();
+  renderSegments();
+}
+
+// Folder handles can't be put in localStorage, but IndexedDB can store them between sessions
+function runSettingsRequest(accessMode, makeRequest) {
+  return new Promise((resolve, reject) => {
+    const openRequest = indexedDB.open("transcriptViewer", 1);
+    openRequest.onupgradeneeded = () => openRequest.result.createObjectStore("settings");
+    openRequest.onerror = () => reject(openRequest.error);
+    openRequest.onsuccess = () => {
+      const settingsStore = openRequest.result.transaction("settings", accessMode).objectStore("settings");
+      const settingRequest = makeRequest(settingsStore);
+      settingRequest.onsuccess = () => resolve(settingRequest.result);
+      settingRequest.onerror = () => reject(settingRequest.error);
+    };
+  });
+}
+
+async function writeFileToFolder(targetFolderHandle, fileName, fileContents) {
+  const fileHandle = await targetFolderHandle.getFileHandle(fileName, { create: true });
+  const fileWriter = await fileHandle.createWritable();
+  await fileWriter.write(fileContents);
+  await fileWriter.close();
+}
+
+openFolderButton.addEventListener("click", async () => {
+  if (hasUnsavedEdits && !confirm("Discard unsaved edits to the current transcript?")) return;
+  const startFolderHandle = await runSettingsRequest("readonly", (settingsStore) => settingsStore.get("startFolder"));
+  const pickerOptions = { mode: "readwrite" };
+  if (startFolderHandle) pickerOptions.startIn = startFolderHandle;
+  interviewFolderHandle = await window.showDirectoryPicker(pickerOptions);
+
+  const topLevelFiles = [];
+  // Only files directly inside the folder, so the "edited" subfolder (and hidden "._" files) are never read
+  for await (const entryHandle of interviewFolderHandle.values()) {
+    if (entryHandle.kind === "file" && !entryHandle.name.startsWith(".")) {
+      topLevelFiles.push(await entryHandle.getFile());
+    }
+  }
+  await loadFolder(interviewFolderHandle.name, topLevelFiles);
+});
+
+setStartFolderButton.addEventListener("click", async () => {
+  const chosenStartFolder = await window.showDirectoryPicker();
+  await runSettingsRequest("readwrite", (settingsStore) => settingsStore.put(chosenStartFolder, "startFolder"));
+  startFolderName.textContent = `Start folder: ${chosenStartFolder.name}`;
+});
+
+runSettingsRequest("readonly", (settingsStore) => settingsStore.get("startFolder")).then((savedStartFolder) => {
+  if (savedStartFolder) startFolderName.textContent = `Start folder: ${savedStartFolder.name}`;
+});
+
+saveButton.addEventListener("click", async () => {
+  const savedSegments = segmentList.map((segment) => {
+    const { originalText, ...segmentFields } = segment;
+    const savedSegment = { ...segmentFields, speaker: speakerDisplayNames[segment.speaker], text: segment.text.trim() };
+    if (savedSegment.text !== originalText) savedSegment.originalText = originalText;
+    return savedSegment;
+  });
+  const plainTranscript = savedSegments
+    .map((segment) => `[${formatTimecode(segment.start)}] ${segment.speaker}: ${segment.text}`)
+    .join("\n\n");
+
+  const editedFolderHandle = await interviewFolderHandle.getDirectoryHandle("edited", { create: true });
+  await writeFileToFolder(editedFolderHandle, transcriptFileName, JSON.stringify(savedSegments, null, 2));
+  await writeFileToFolder(editedFolderHandle, plainTextFileName, plainTranscript);
+
+  hasUnsavedEdits = false;
+  saveStatus.textContent = `Saved ${transcriptFileName} and ${plainTextFileName} to ${interviewFolderHandle.name}/edited at ${new Date().toLocaleTimeString()}`;
+});
+
+for (const skipButton of document.querySelectorAll(".skipButton")) {
+  skipButton.addEventListener("click", () => {
+    audioPlayer.currentTime += Number(skipButton.dataset.seconds);
+  });
+}
+
+audioPlayer.addEventListener("timeupdate", () => {
+  let currentIndex = -1;
+  for (let i = 0; i < segmentList.length; i++) {
+    if (segmentList[i].start > audioPlayer.currentTime) break;
+    currentIndex = i;
+  }
+  if (currentIndex === activeSegmentIndex) return;
+
+  if (activeSegmentIndex >= 0) segmentElements[activeSegmentIndex].classList.remove("active");
+  activeSegmentIndex = currentIndex;
+  if (currentIndex < 0) return;
+  segmentElements[currentIndex].classList.add("active");
+
+  // Don't scroll the page out from under someone who is typing a correction
+  const isEditing = document.activeElement && document.activeElement.classList.contains("text");
+  if (!isEditing) segmentElements[currentIndex].scrollIntoView({ block: "center" });
+});
+
+</script>
+</body>
+</html>
