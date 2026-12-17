@@ -7,3 +7,6 @@ init.txt
 inter/temp_audio/
 output/*
 !output/init.txt
+
+input/*
+!input/init.txt
